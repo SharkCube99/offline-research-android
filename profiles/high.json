@@ -18,5 +18,10 @@
   "planner": {
     "model_file": "Qwen3-1.7B-Q8_0.gguf",
     "context_size": 1024
+  },
+  "quick": {
+    "retrieval_budget_tokens": 200,
+    "source_passages": 4,
+    "max_tokens": 256
   }
 }

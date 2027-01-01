@@ -8,6 +8,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import android.Manifest
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.padding
@@ -21,6 +25,8 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -36,8 +42,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -45,22 +53,31 @@ import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.offlineresearch.engine.EngineMetrics
 import app.offlineresearch.engine.SystemSnapshot
+import app.offlineresearch.profiles.AnswerMode
 import app.offlineresearch.profiles.ProfileChoice
 import app.offlineresearch.profiles.ProfileSelector
 import app.offlineresearch.rag.AnswerPart
 import app.offlineresearch.rag.Citations
 import app.offlineresearch.rag.Passage
 import app.offlineresearch.rag.RagStage
+import app.offlineresearch.setup.ImportResult
 import java.util.Locale
 
-/** Which sources the panel shows, and which one to open on. */
-private data class OpenSources(val sources: List<Passage>, val selected: Int)
+/** Where the browser gets the app's files; the app itself has no network permission. */
+private const val DOWNLOAD_PAGE = "https://www.offr.world/get"
+
+/**
+ * Which sources the panel shows, and which one to open on. Passages shown while
+ * the answer is being prepared are not [numbered]: an answer's [1] is another list.
+ */
+private data class OpenSources(val sources: List<Passage>, val selected: Int, val numbered: Boolean = true)
 
 @Composable
 fun ChatScreen(viewModel: ChatViewModel) {
@@ -74,40 +91,71 @@ fun ChatScreen(viewModel: ChatViewModel) {
     // the first time; whatever the reply, the question is then sent.
     var awaitingPermission by remember { mutableStateOf<String?>(null) }
     val askForLocation = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        awaitingPermission?.let(viewModel::send)
+        awaitingPermission?.let { viewModel.send(it) }
         awaitingPermission = null
     }
+    val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), viewModel::importFiles)
+    // Any type: Android does not know .gguf or .db, and the files are checked when they are copied.
+    val addFiles = { pickFiles.launch(arrayOf("*/*")) }
 
     // An answer takes minutes. If the screen times out, Android moves the app to
     // the background, where it gets less CPU and is the first to be killed.
     val view = LocalView.current
-    LaunchedEffect(state.generating) { view.keepScreenOn = state.generating }
+    val busy = state.generating || state.importing != null
+    LaunchedEffect(busy) { view.keepScreenOn = busy }
 
-    // Follow the reply as it streams in.
-    val lastLength = state.messages.lastOrNull()?.text?.length ?: 0
-    LaunchedEffect(state.messages.size, lastLength) {
-        if (state.messages.isNotEmpty()) listState.scrollToItem(state.messages.lastIndex, Int.MAX_VALUE)
+    // Follow the reply as it streams in, until the reader scrolls away to read a
+    // passage above it; scrolling back to the end, or asking again, follows again.
+    var follow by remember { mutableStateOf(true) }
+    LaunchedEffect(listState) {
+        listState.interactionSource.interactions.collect { if (it is DragInteraction.Start) follow = false }
+    }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }
+            .collect { (moving, more) -> if (!moving && !more) follow = true }
+    }
+    val last = state.messages.lastOrNull()
+    LaunchedEffect(state.messages.size) { follow = true }
+    // The finished answer grows once more: its warning, its buttons and the figures below the list.
+    LaunchedEffect(state.messages.size, last?.text?.length, last?.previews?.size, last?.stage, busy, state.metrics) {
+        if (follow && state.messages.isNotEmpty()) listState.scrollToItem(state.messages.lastIndex, Int.MAX_VALUE)
     }
 
     Scaffold(modifier = Modifier.fillMaxSize().imePadding()) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 12.dp)) {
-            StatusLine(state.status, state.stressProgress, onRetry = viewModel::loadModel, onSettings = { showSettings = true })
+            StatusLine(
+                state.status,
+                state.stressProgress,
+                importing = state.importing != null,
+                onAddFiles = addFiles,
+                onRetry = viewModel::loadModel,
+                onSettings = { showSettings = true },
+            )
+            ImportStatus(state.importing, state.importResults, onStop = viewModel::stopImport)
 
             LazyColumn(
                 state = listState,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                itemsIndexed(state.messages) { _, message ->
+                itemsIndexed(state.messages) { index, message ->
                     if (message.fromUser) {
                         QuestionBubble(message.text)
                     } else {
-                        AnswerBubble(message, onOpenSources = { selected -> openSources = OpenSources(message.sources, selected) })
+                        AnswerBubble(
+                            message,
+                            latest = index == state.messages.lastIndex,
+                            onOpenSources = { selected -> openSources = OpenSources(message.sources, selected) },
+                            onOpenPreview = { selected -> openSources = OpenSources(message.previews, selected, numbered = false) },
+                            onAskCarefully = { viewModel.send(message.question, AnswerMode.CAREFUL) }
+                                .takeIf { !busy && AnswerMode.CAREFUL in state.modes() },
+                        )
                     }
                 }
             }
 
             state.metrics?.let { MetricsLine(it, state.system) }
+            if (state.modes().size > 1) ModePicker(state.activeMode, enabled = !busy, onMode = viewModel::setMode)
 
             Row(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
@@ -118,7 +166,7 @@ fun ChatScreen(viewModel: ChatViewModel) {
                     value = draft,
                     onValueChange = { draft = it },
                     modifier = Modifier.weight(1f),
-                    enabled = ready,
+                    enabled = ready && state.importing == null,
                     placeholder = { Text("Ask a question") },
                     maxLines = 4,
                 )
@@ -137,7 +185,7 @@ fun ChatScreen(viewModel: ChatViewModel) {
                             }
                             draft = ""
                         },
-                        enabled = ready && draft.isNotBlank(),
+                        enabled = ready && state.importing == null && draft.isNotBlank(),
                     ) { Text("Send") }
                 }
             }
@@ -151,6 +199,10 @@ fun ChatScreen(viewModel: ChatViewModel) {
         SettingsDialog(
             state = state,
             onChoice = viewModel::setProfileChoice,
+            onAddFiles = {
+                showSettings = false
+                addFiles()
+            },
             onStress = {
                 showSettings = false
                 viewModel.runStress()
@@ -160,10 +212,91 @@ fun ChatScreen(viewModel: ChatViewModel) {
     }
 }
 
+private fun ChatUiState.modes(): Set<AnswerMode> = (status as? ModelStatus.Ready)?.modes.orEmpty()
+
+/** Quick or careful, for the next question. Both models are loaded, so switching costs nothing. */
+@Composable
+private fun ModePicker(mode: AnswerMode, enabled: Boolean, onMode: (AnswerMode) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        for ((choice, label) in listOf(AnswerMode.QUICK to "Quick", AnswerMode.CAREFUL to "Careful")) {
+            FilterChip(selected = mode == choice, onClick = { onMode(choice) }, enabled = enabled, label = { Text(label) })
+        }
+        Text(
+            if (mode == AnswerMode.QUICK) "Small model, sooner, more mistakes" else "Large model, slower, better answers",
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+/** The two steps that put models and library on the phone without a computer. */
+@Composable
+private fun AddFilesSteps(enabled: Boolean, onAddFiles: () -> Unit) {
+    val browser = LocalUriHandler.current
+    val small = MaterialTheme.typography.bodySmall
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("1. Download the files in your browser. This app has no internet access.", style = small)
+        // No browser on the phone is the only way this fails; the address is then there to type.
+        Button(onClick = { runCatching { browser.openUri(DOWNLOAD_PAGE) } }) { Text("Open download page") }
+        Text(DOWNLOAD_PAGE, style = small, fontFamily = FontFamily.Monospace)
+        Text("2. Add them here. Pick all the downloaded files at once.", style = small)
+        Button(onClick = onAddFiles, enabled = enabled) { Text("Add downloaded files") }
+    }
+}
+
+/** Progress of a copy, then what became of each file. */
+@Composable
+private fun ImportStatus(importing: ImportProgress?, results: List<ImportResult>, onStop: () -> Unit) {
+    if (importing == null && results.isEmpty()) return
+    val small = MaterialTheme.typography.bodySmall
+    Column(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+        results.forEach { result ->
+            val good = result is ImportResult.Added || result is ImportResult.AlreadyThere
+            Text(importMessage(result), style = small, color = if (good) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error)
+        }
+        if (importing != null) {
+            Text(
+                // No name yet: waiting for a model load to end before the first file.
+                if (importing.name.isEmpty()) {
+                    "Getting ready to add files…"
+                } else {
+                    String.format(Locale.US, "Adding %d of %d: %s (%.0f%%)", importing.index, importing.total, importing.name, importing.fraction * 100)
+                },
+                style = small,
+            )
+            LinearProgressIndicator(progress = { importing.fraction }, modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp))
+            OutlinedButton(onClick = onStop) { Text("Stop") }
+        } else if (results.any { it is ImportResult.Added }) {
+            Text("You can now delete the copies in your Downloads folder to free space.", style = small)
+        }
+    }
+}
+
+private fun importMessage(result: ImportResult): String = when (result) {
+    is ImportResult.Added -> "Added ${result.name}"
+    is ImportResult.AlreadyThere -> "${result.name} was already there"
+    is ImportResult.NotOurs -> "${result.name} is not one of this app's files"
+    is ImportResult.WrongSize -> String.format(
+        Locale.US,
+        "%s is not complete (%.0f of %.0f MB). Let the browser finish the download, then add it again.",
+        result.name, result.have / 1e6, result.want / 1e6,
+    )
+    is ImportResult.Damaged -> "${result.name} is damaged. Download it again."
+    is ImportResult.NoSpace -> String.format(
+        Locale.US, "%s needs %.1f GB free while it is copied; %.1f GB is free.", result.name, result.need / 1e9, result.free / 1e9,
+    )
+    is ImportResult.Failed -> "${result.name} could not be added: ${result.reason}"
+}
+
 @Composable
 private fun SettingsDialog(
     state: ChatUiState,
     onChoice: (ProfileChoice) -> Unit,
+    onAddFiles: () -> Unit,
     onStress: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -179,7 +312,7 @@ private fun SettingsDialog(
         onDismissRequest = onDismiss,
         title = { Text("Settings") },
         text = {
-            Column {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                 Text("Model profile", fontWeight = FontWeight.Bold)
                 labels.forEach { (choice, label) ->
                     Row(
@@ -187,7 +320,7 @@ private fun SettingsDialog(
                             .fillMaxWidth()
                             .selectable(
                                 selected = state.profileChoice == choice,
-                                enabled = !state.generating,
+                                enabled = !state.generating && state.importing == null,
                                 onClick = { onChoice(choice) },
                             ),
                         verticalAlignment = Alignment.CenterVertically,
@@ -200,6 +333,8 @@ private fun SettingsDialog(
                     Text("A profile.json pushed over adb is active and overrides this choice.", style = small)
                 }
                 Text("Changing the profile reloads the models.", style = small)
+                Text("Models and library", fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 12.dp, bottom = 4.dp))
+                AddFilesSteps(enabled = !state.generating && state.importing == null, onAddFiles = onAddFiles)
                 OutlinedButton(
                     onClick = onStress,
                     enabled = state.status is ModelStatus.Ready && !state.generating,
@@ -212,7 +347,14 @@ private fun SettingsDialog(
 }
 
 @Composable
-private fun StatusLine(status: ModelStatus, stressProgress: String?, onRetry: () -> Unit, onSettings: () -> Unit) {
+private fun StatusLine(
+    status: ModelStatus,
+    stressProgress: String?,
+    importing: Boolean,
+    onAddFiles: () -> Unit,
+    onRetry: () -> Unit,
+    onSettings: () -> Unit,
+) {
     val small = MaterialTheme.typography.bodySmall
     Column(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
         when (status) {
@@ -223,12 +365,17 @@ private fun StatusLine(status: ModelStatus, stressProgress: String?, onRetry: ()
                         "${status.corpora.joinToString(", ")} · search: ${status.planner ?: "keywords"} · offline",
                     style = small,
                 )
+                if (AnswerMode.CAREFUL !in status.modes) {
+                    Text("Quick answers only. Add the large model in Settings for careful ones.", style = small)
+                }
                 stressProgress?.let { Text("Stress test: question $it", style = small, fontWeight = FontWeight.Bold) }
             }
             is ModelStatus.Missing -> {
-                Text("${status.what} not found", color = MaterialTheme.colorScheme.error)
+                Text("Set up your offline library", style = MaterialTheme.typography.titleMedium)
+                AddFilesSteps(enabled = !importing, onAddFiles = onAddFiles)
+                Text("Missing: ${status.what}", style = small, modifier = Modifier.padding(top = 12.dp))
                 Text(
-                    "Run scripts/setup.sh from a computer, or push the file with adb into one of:",
+                    "With a computer: run scripts/setup.sh, or push the file with adb into one of:",
                     style = small,
                 )
                 SelectionContainer {
@@ -263,7 +410,14 @@ private fun QuestionBubble(text: String) {
 }
 
 @Composable
-private fun AnswerBubble(message: ChatMessage, onOpenSources: (selected: Int) -> Unit) {
+private fun AnswerBubble(
+    message: ChatMessage,
+    latest: Boolean,
+    onOpenSources: (selected: Int) -> Unit,
+    onOpenPreview: (selected: Int) -> Unit,
+    /** Null while it cannot be asked again. */
+    onAskCarefully: (() -> Unit)?,
+) {
     val colors = MaterialTheme.colorScheme
     val citationStyle = TextLinkStyles(SpanStyle(color = colors.primary, fontWeight = FontWeight.Bold))
     val text = buildAnnotatedString {
@@ -284,24 +438,24 @@ private fun AnswerBubble(message: ChatMessage, onOpenSources: (selected: Int) ->
             .background(colors.surfaceVariant, RoundedCornerShape(12.dp))
             .padding(horizontal = 12.dp, vertical = 8.dp),
     ) {
-        // Until the model's own words arrive, show what search found: it is useful
-        // at once, and it is labelled as source text so it is not mistaken for the answer.
-        if (text.isEmpty() && message.preview != null) {
+        // What search found is useful at once, long before the model's first word. It
+        // stays in place while the answer is written underneath, and is labelled as
+        // library text so it is not mistaken for the answer. Older answers drop it:
+        // their Sources button holds what the answer was made from.
+        if (latest && message.previews.isNotEmpty()) {
             Text(
-                "Found in ${message.preview.corpus.replaceFirstChar { it.uppercase() }} · ${message.preview.title}",
+                "From your library · tap to read",
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Bold,
                 color = colors.onSurfaceVariant,
             )
-            Text(
-                message.preview.excerpt.removePrefix("${message.preview.title}: "),
-                style = MaterialTheme.typography.bodyMedium,
-                color = colors.onSurfaceVariant,
-                modifier = Modifier.padding(bottom = 6.dp),
-            )
+            message.previews.forEachIndexed { index, passage -> PreviewCard(passage, onClick = { onOpenPreview(index + 1) }) }
+        }
+        if (message.mode == AnswerMode.QUICK && text.isNotEmpty()) {
+            Text("Quick answer", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = colors.onSurfaceVariant)
         }
         if (text.isNotEmpty()) Text(text = text, color = colors.onSurfaceVariant)
-        stageLabel(message.stage, message.sources.size)?.let {
+        stageLabel(message.stage, message.sources.size, message.mode)?.let {
             Text(it, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         }
         if (Citations.hasUnsourced(message.text)) {
@@ -312,18 +466,53 @@ private fun AnswerBubble(message: ChatMessage, onOpenSources: (selected: Int) ->
                 modifier = Modifier.padding(top = 6.dp),
             )
         }
+        // Finished, with something to say: a quick answer always says what it is.
+        if (message.mode == AnswerMode.QUICK && message.stage == null && text.isNotEmpty()) {
+            Text(
+                "Written by the small model, which makes more mistakes. Check the sources before you rely on it.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.error,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+            onAskCarefully?.let { OutlinedButton(onClick = it) { Text("Answer carefully") } }
+        }
         if (message.sources.isNotEmpty()) {
             TextButton(onClick = { onOpenSources(0) }) { Text("Sources (${message.sources.size})") }
         }
     }
 }
 
+@Composable
+private fun PreviewCard(passage: Passage, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .background(colors.surface, RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    ) {
+        Text(
+            "${passage.title} · ${passage.corpus.replaceFirstChar { it.uppercase() }}",
+            style = MaterialTheme.typography.labelMedium,
+            color = colors.primary,
+        )
+        Text(
+            passage.excerpt.removePrefix("${passage.title}: "),
+            style = MaterialTheme.typography.bodySmall,
+            maxLines = 4,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
 /** What to show while the answer is not streaming yet. */
-private fun stageLabel(stage: RagStage?, sources: Int): String? = when (stage) {
+private fun stageLabel(stage: RagStage?, sources: Int, mode: AnswerMode?): String? = when (stage) {
     RagStage.LOCATING -> "Finding where you are (GPS, no network)…"
     RagStage.PLANNING -> "Planning searches…"
     RagStage.SEARCHING -> "Searching offline sources…"
-    RagStage.THINKING -> "Thinking deeper… reading $sources ${if (sources == 1) "source" else "sources"}"
+    RagStage.THINKING -> "${if (mode == AnswerMode.QUICK) "Writing a quick answer" else "Thinking deeper"}… reading $sources ${if (sources == 1) "source" else "sources"}"
     RagStage.ANSWERING, null -> null
 }
 
@@ -350,7 +539,7 @@ private fun SourcesPanel(open: OpenSources, onDismiss: () -> Unit) {
                         )
                         .padding(12.dp),
                 ) {
-                    Text("[$number] ${source.title}", fontWeight = FontWeight.Bold)
+                    Text(if (open.numbered) "[$number] ${source.title}" else source.title, fontWeight = FontWeight.Bold)
                     Text(
                         "${source.corpus.replaceFirstChar { it.uppercase() }} · ${source.url}",
                         style = MaterialTheme.typography.labelSmall,

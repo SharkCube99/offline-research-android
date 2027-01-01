@@ -7,6 +7,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.material3.MaterialTheme
+import app.offlineresearch.profiles.AnswerMode
 import app.offlineresearch.profiles.ProfileChoice
 import app.offlineresearch.rag.Position
 import app.offlineresearch.ui.ChatScreen
@@ -35,6 +36,7 @@ class MainActivity : ComponentActivity() {
 
     // Lets scripts drive the app over adb:
     //   adb shell am start -n app.offlineresearch/.MainActivity --es ask "..."
+    //   adb shell am start -n app.offlineresearch/.MainActivity --es mode quick --es ask "..."
     //   adb shell am start -n app.offlineresearch/.MainActivity --es profile high
     //   adb shell am start -n app.offlineresearch/.MainActivity --ei stress 20
     //   adb shell am start -n app.offlineresearch/.MainActivity --es gps "39.7392,-104.9903" --es ask "..."
@@ -47,12 +49,14 @@ class MainActivity : ComponentActivity() {
         if (stress > 0) {
             chatViewModel.runStress(stress)
         } else {
-            intent.getStringExtra(EXTRA_ASK)?.takeIf { it.isNotBlank() }?.let(chatViewModel::ask)
+            intent.getStringExtra(EXTRA_ASK)?.takeIf { it.isNotBlank() }
+                ?.let { chatViewModel.ask(it, AnswerMode.parse(intent.getStringExtra(EXTRA_MODE))) }
         }
     }
 
     companion object {
         const val EXTRA_ASK = "ask"
+        const val EXTRA_MODE = "mode"
         const val EXTRA_PROFILE = "profile"
         const val EXTRA_STRESS = "stress"
         const val EXTRA_GPS = "gps"

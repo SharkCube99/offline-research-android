@@ -6,13 +6,15 @@ It is an entry for the [offline AI research app bounty](https://poidh.xyz/mainne
 
 ## What it does
 
+- **Something to read at once.** The best passages from the library appear as soon as the search returns and stay above the answer while it is written.
+- **Quick or careful.** Pick per question: the small model from a few passages, or the large model from more.
 - **Answers with sources.** A small model (Qwen3-1.7B) turns the question into searches. The app searches its library with SQLite full-text search and picks the sentences that bear on the question. A larger model writes the answer with `[1]`-style citations that open the source passage.
 - **Two model sizes, chosen by the phone's memory.** Under 10 GB of RAM: Qwen3-4B. From 10 GB: Qwen3.6-35B-A3B at 2 bits, a mixture-of-experts model larger than the phone's memory, streamed from storage by the [BigMoeOnEdge](https://github.com/Helldez/BigMoeOnEdge) engine. Changing the model is a change to a JSON profile, not to code.
 - **A library of seven files** (24.6 GB): English Wikipedia (the most-viewed 31% of articles), all of Wikivoyage, everyday places by city, vegan and vegetarian restaurants, Ethereum and post-quantum cryptography texts, a first-aid book, and practical facts per country.
 - **Says what has no source.** Where the library falls short the model may answer from what it knows, under a line that marks that part as unsourced, and the app shows a warning beside it.
 - **Exact arithmetic for conversions.** Quantities in a question (fuel use, temperature, battery capacity, distance, weight) are converted by the app and given to the model as a source.
 - **"Near me".** With the location permission, the phone's position becomes a city name on the phone and the question is answered for that city.
-- **Offline by construction.** The app has no network permission (`scripts/verify_offline.sh` checks every build) and does not use Google Play Services. Models and the library reach the phone over USB. The location permission is asked for only when a question is about "near me", and with no network permission the position cannot leave the phone.
+- **Offline by construction.** The app has no network permission (`scripts/verify_offline.sh` checks every build) and does not use Google Play Services. Models and the library reach the phone over USB, or through the phone's own browser and file picker. The location permission is asked for only when a question is about "near me", and with no network permission the position cannot leave the phone.
 
 ## Where it stands
 
@@ -36,6 +38,12 @@ What this does not show:
 - **Known weak points:** restaurant lists come from map data and include places that have closed; unsourced parts of an answer can be wrong; a small model does not always use the unsourced label.
 
 Other entries to the bounty report higher scores and faster answers on 12 GB phones.
+
+## Set it up on the phone, without a computer
+
+From version 0.9.0. Open <https://www.offr.world/get> in Chrome on the phone and tap **Download everything**: the app, the small model and a starter library, 2.2 GB. Install the app, tap **Add downloaded files** in it and pick what was downloaded. The browser does the downloading; the app has no network permission, and it checks each file against its published SHA-256 before using it.
+
+This gives **quick answers**, written by the small model (Qwen3-1.7B) from fewer passages. They come with a warning, because a model that size makes more mistakes; their quality and speed have not been measured yet. Add the Qwen3-4B model the same way for careful answers, and more of the library when you want it. A file needs twice its size free while it is being added, so for Wikipedia (22.6 GB) the script below is easier.
 
 ## Quick start without building
 

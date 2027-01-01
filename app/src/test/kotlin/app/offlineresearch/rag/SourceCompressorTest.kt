@@ -2,7 +2,6 @@ package app.offlineresearch.rag
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -170,15 +169,24 @@ class SourceCompressorTest {
     @Test
     fun noPassagesGiveNoSourcesAndNoPreview() {
         assertTrue(SourceCompressor(100).select("anything", emptyList()).isEmpty())
-        assertNull(SourceCompressor(100).preview("anything", emptyList()))
+        assertTrue(SourceCompressor(100).previews("anything", emptyList()).isEmpty())
     }
 
     @Test
     fun thePreviewIsAShortExcerptOfTheBestPassage() {
-        val preview = SourceCompressor(400).preview("What causes the tides?", listOf(tide, moon), previewTokens = 30)!!
+        val preview = SourceCompressor(400).previews("What causes the tides?", listOf(tide, moon), previewTokens = 30).first()
         assertEquals("Tide", preview.title)
         assertTrue("Tides are caused by the gravity of the Moon and the Sun." in preview.excerpt)
         assertTrue(roughTokens(preview.excerpt) <= 34)
+    }
+
+    @Test
+    fun previewsShowOnePassagePerArticleAndKeepItsFullText() {
+        val more = tide.copy(id = tide.id + 100, seq = tide.seq + 1)
+        val previews = SourceCompressor(400).previews("What causes the tides?", listOf(tide, more, moon))
+        assertEquals(listOf("Tide", "Moon"), previews.map { it.title })
+        assertEquals(tide.text, previews.first().text)
+        assertEquals(1, SourceCompressor(400).previews("What causes the tides?", listOf(tide, more, moon), count = 1).size)
     }
 }
 

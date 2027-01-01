@@ -70,7 +70,7 @@ class RagPipelineTest {
         ownKnowledge: Boolean = true,
     ) = RagPipeline(
         planner, Retriever(mapOf("wikipedia" to index)), ContextBudgeter(budget, countTokens = answerer::countTokens),
-        answerer, settings.copy(ownKnowledge = ownKnowledge), seed = { 7 }, preview = SourceCompressor(200)::preview,
+        answerer, settings.copy(ownKnowledge = ownKnowledge), seed = { 7 }, previews = SourceCompressor(200)::previews,
     )
 
     private fun run(pipeline: RagPipeline, question: String) = runBlocking { pipeline.answer(question).toList() }
@@ -93,12 +93,18 @@ class RagPipelineTest {
     }
 
     @Test
-    fun aPreviewOfTheBestMatchArrivesBeforeThePlannerRuns() {
+    fun previewsOfTheBestMatchesArriveBeforeThePlannerRuns() {
         val events = run(pipeline(FakeEngine(listOf("ok"))), "What causes the tides?")
-        val preview = events.filterIsInstance<RagEvent.Preview>().single().passage
+        val preview = events.filterIsInstance<RagEvent.Preview>().single().passages.first()
         assertEquals("Tide", preview.title)
         assertTrue(preview.excerpt.startsWith("Tide: Tides are caused"))
         assertTrue(events.indexOfFirst { it is RagEvent.Preview } < events.indexOf(RagEvent.Stage(RagStage.PLANNING)))
+    }
+
+    @Test
+    fun nothingFoundShowsNoPreviews() {
+        val events = run(pipeline(FakeEngine(listOf("ok"))), "xylophone quizzical")
+        assertTrue(events.none { it is RagEvent.Preview })
     }
 
     @Test

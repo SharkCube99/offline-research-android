@@ -50,15 +50,27 @@ object PromptBuilder {
         If the sources do not hold the answer, answer briefly from what you know and say that this part is not from the sources.
     """.trimIndent()
 
+    // The quick answerer is the smallest model in the app, and what it knows by
+    // itself is the least reliable, so it is held to the sources.
+    private val SHORT_SOURCES_ONLY = """
+        Answer the question in a few clear sentences, using only the numbered sources below.
+        After each fact put the number of the source it came from in square brackets, like [1].
+        If the sources do not hold the answer, say in one sentence that they do not cover it, and add nothing else.
+    """.trimIndent()
+
     private const val EXCERPTS = "- A source may be an excerpt; \"…\" marks where text was left out."
 
     /**
      * [suffix] carries model-specific switches from the profile, such as "/no_think".
      * [ownKnowledge] lets the model answer what the sources leave out, under the [UNSOURCED] line.
-     * [short] replaces the rules with three plain sentences, for models too small to follow the full set.
+     * [short] replaces the rules with three plain sentences, for models too small to follow the full set;
+     * with [ownKnowledge] off they hold the model to the sources.
      */
     fun system(suffix: String = "", ownKnowledge: Boolean = true, short: Boolean = false): String {
-        if (short) return if (suffix.isBlank()) SHORT else "$SHORT\n\n${suffix.trim()}"
+        if (short) {
+            val sentences = if (ownKnowledge) SHORT else SHORT_SOURCES_ONLY
+            return if (suffix.isBlank()) sentences else "$sentences\n\n${suffix.trim()}"
+        }
         val rules = listOf(FROM_SOURCES, if (ownKnowledge) OWN_KNOWLEDGE else SOURCES_ONLY, EXCERPTS).joinToString("\n")
         val contract = "$OPENING\n\nHow to answer:\n$rules"
         return if (suffix.isBlank()) contract else "$contract\n\n${suffix.trim()}"

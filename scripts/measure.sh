@@ -14,7 +14,8 @@
 #   --batch N         n_batch (default: the base profile's value)
 #   --budget N        retrieval_budget_tokens (default: the base profile's value)
 #   --base FILE       Profile to start from (default: profiles/low.json)
-#   --max-tokens N    Cap on generated tokens per answer (default: 64)
+#   --max-tokens N    Cap on generated tokens per careful answer (default: 64)
+#   --mode MODE       careful (default) or quick: which of the two ways of answering to measure
 #   --label NAME      Name used in output files (default: built from the options)
 #   --keep-profile    Leave the profile override on the phone afterwards
 #   --serial ID       adb device serial, if more than one device is attached
@@ -40,6 +41,7 @@ AFFINITY="none"
 BATCH=""
 BUDGET=""
 MAX_TOKENS=64
+MODE="careful"
 LABEL=""
 KEEP=0
 SERIAL=""
@@ -56,16 +58,18 @@ while [ $# -gt 0 ]; do
         --budget)       BUDGET="${2:-}"; shift 2 ;;
         --base)         BASE="${2:-}"; shift 2 ;;
         --max-tokens)   MAX_TOKENS="${2:-}"; shift 2 ;;
+        --mode)         MODE="${2:-}"; shift 2 ;;
         --label)        LABEL="${2:-}"; shift 2 ;;
         --serial)       SERIAL="${2:-}"; shift 2 ;;
         --keep-profile) KEEP=1; shift ;;
-        -h|--help)      sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)      sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *)              die "unknown option: $1" ;;
     esac
 done
 
 case "$THREADS" in ''|*[!0-9]*) die "--threads N is required" ;; esac
 case "$BATCH_THREADS" in ''|*[!0-9]*) die "--batch-threads must be a number" ;; esac
+case "$MODE" in careful|quick) ;; *) die "--mode must be careful or quick" ;; esac
 case "$AFFINITY" in none|fastest) ;; *) die "--affinity must be none or fastest" ;; esac
 [ -f "$BASE" ] || die "profile not found: $BASE"
 for key in name n_threads n_threads_batch thread_affinity n_batch max_tokens retrieval_budget_tokens; do
@@ -74,6 +78,7 @@ done
 BATCH_THREADS_LABEL=""
 if [ "$BATCH_THREADS" -gt 0 ]; then BATCH_THREADS_LABEL="x$BATCH_THREADS"; fi
 [ -n "$LABEL" ] || LABEL="t${THREADS}${BATCH_THREADS_LABEL}-${AFFINITY}${BATCH:+-b$BATCH}${BUDGET:+-budget$BUDGET}"
+[ "$MODE" = careful ] || LABEL="$LABEL-$MODE"
 
 require_device
 adb shell pm path "$PKG" >/dev/null 2>&1 || die "$PKG is not installed; run scripts/setup.sh first"
@@ -131,7 +136,7 @@ grep -E "loaded '|pinned" "$OUT.txt" || true
 
 for question in "${QUESTIONS[@]}"; do
     before="$(answers)"
-    adb shell "am start -n $ACTIVITY --es ask '$question'" >/dev/null 2>&1
+    adb shell "am start -n $ACTIVITY --es mode $MODE --es ask '$question'" >/dev/null 2>&1
     waited=0
     until [ "$(answers)" -gt "$before" ]; do
         [ -n "$(adb shell pidof "$PKG" | tr -d '\r')" ] || die "the app died while answering: $question"

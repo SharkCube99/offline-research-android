@@ -69,6 +69,11 @@ data class ModelProfile(
     @SerialName("answer_rules") val answerRules: String = "full",
     /** The small model that writes search queries. Null = keyword search only. */
     val planner: PlannerProfile? = null,
+    /**
+     * Quick answers: the planner's model, which is in memory anyway, writes the
+     * answer itself from fewer passages. Null, or no planner, = not offered.
+     */
+    val quick: QuickProfile? = null,
     /** A reranking model that reorders search results by meaning. Null = search's own order. */
     val reranker: RerankerProfile? = null,
 ) {
@@ -91,6 +96,14 @@ data class PlannerProfile(
      * its few tokens on thoughts and returns no searches.
      */
     @SerialName("prompt_suffix") val promptSuffix: String = "/no_think",
+)
+
+/** What a quick answer is given and allowed; its model, context and prompt switch are the planner's. */
+@Serializable
+data class QuickProfile(
+    @SerialName("retrieval_budget_tokens") val retrievalBudgetTokens: Int = 200,
+    @SerialName("source_passages") val sourcePassages: Int = 4,
+    @SerialName("max_tokens") val maxTokens: Int = 256,
 )
 
 @Serializable
@@ -117,6 +130,11 @@ class ProfileStore(private val context: Context) {
     var choice: ProfileChoice
         get() = ProfileChoice.parse(settings.getString(KEY_CHOICE, null))
         set(value) = settings.edit().putString(KEY_CHOICE, value.name).apply()
+
+    /** Quick or careful answers; careful until the user picks quick. */
+    var mode: AnswerMode
+        get() = AnswerMode.parse(settings.getString(KEY_MODE, null)) ?: AnswerMode.CAREFUL
+        set(value) = settings.edit().putString(KEY_MODE, value.name).apply()
 
     fun totalRamBytes(): Long {
         val info = ActivityManager.MemoryInfo()
@@ -166,5 +184,6 @@ class ProfileStore(private val context: Context) {
         const val OVERRIDE_FILE = "profile.json"
         const val MODELS_DIR = "models"
         private const val KEY_CHOICE = "profile_choice"
+        private const val KEY_MODE = "answer_mode"
     }
 }
