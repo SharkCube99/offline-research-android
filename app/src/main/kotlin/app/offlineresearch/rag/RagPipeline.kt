@@ -15,10 +15,11 @@ sealed interface RagEvent {
     data class Stage(val stage: RagStage) : RagEvent
 
     /**
-     * The best match of the first search, shortened. It is shown at once, as
-     * source text and not as the answer, while the model is still working.
+     * The best matches of the first search, shortened, best first. They are shown
+     * at once, as source text and not as the answer, while the model is still
+     * working. Never empty.
      */
-    data class Preview(val passage: Passage) : RagEvent
+    data class Preview(val passages: List<Passage>) : RagEvent
 
     /** The numbered sources the answer may cite; `sources[0]` is source 1. */
     data class Sources(val sources: List<Passage>) : RagEvent
@@ -76,8 +77,8 @@ class RagPipeline(
     private val answerer: InferenceEngine,
     private val settings: AnswerSettings,
     private val seed: () -> Int,
-    /** Makes the excerpt shown as soon as the first search returns; null shows none. */
-    private val preview: ((question: String, ranked: List<Passage>) -> Passage?)? = null,
+    /** Makes the excerpts shown as soon as the first search returns; null shows none. */
+    private val previews: ((question: String, ranked: List<Passage>) -> List<Passage>)? = null,
     /** Where the reader is, for questions about "near me"; null when the app cannot tell. */
     private val locate: (suspend () -> Place?)? = null,
     /** Reorders and thins what search found before sources are chosen; null leaves search's order. */
@@ -102,7 +103,7 @@ class RagPipeline(
         val implied = QueryBuilder.impliedTerms(question)
         val first = withContext(Dispatchers.IO) { retriever.withLeads(question, retriever.search(question, implied = implied)) }
         var searchMs = System.currentTimeMillis() - firstStart
-        preview?.invoke(question, first)?.let { emit(RagEvent.Preview(it)) }
+        previews?.invoke(question, first)?.takeIf { it.isNotEmpty() }?.let { emit(RagEvent.Preview(it)) }
 
         emit(RagEvent.Stage(RagStage.PLANNING))
         val planStart = System.currentTimeMillis()

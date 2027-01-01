@@ -216,6 +216,15 @@ class PromptBuilderTest {
     }
 
     @Test
+    fun theShortRulesHoldAQuickAnswerToTheSources() {
+        val quick = PromptBuilder.system("/no_think", ownKnowledge = false, short = true)
+        assertTrue("using only the numbered sources" in quick)
+        assertTrue("square brackets" in quick)
+        assertTrue("from what you know" !in quick)
+        assertTrue(quick.endsWith("/no_think"))
+    }
+
+    @Test
     fun theModelIsNotShownThatAListIsUnranked() {
         val intro = "Vegan restaurants in Tokyo: OpenStreetMap lists 18 fully vegan places to eat in Tokyo, Japan, as of 2026-10-06. " +
             "The list is not ranked by quality, because the map data has no ratings. Places confirmed most recently come first. Ain Soph is a fully vegan restaurant."

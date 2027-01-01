@@ -1,5 +1,6 @@
 package app.offlineresearch
 
+import app.offlineresearch.profiles.AnswerMode
 import app.offlineresearch.profiles.ModelProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -47,6 +48,28 @@ class ModelProfileTest {
             assertFalse("$name: mlock must be off", profile.useMlock)
             assertFalse("$name: repack must be off", profile.repack)
         }
+    }
+
+    @Test
+    fun quickAnswersUseThePlannersModelAndFitItsContext() {
+        for (name in listOf("low.json", "high.json")) {
+            val profile = shipped(name)
+            val quick = profile.quick!!
+            assertTrue("$name: fewer passages than a careful answer", quick.retrievalBudgetTokens < profile.retrievalBudgetTokens)
+            // Passages + answer + about 400 tokens for the short rules, a long question and a conversion table.
+            assertTrue("$name: must fit the planner's context", quick.retrievalBudgetTokens + quick.maxTokens + 400 <= profile.planner!!.contextSize)
+            assertTrue("$name: a second model, not the answerer again", profile.planner!!.modelFile != profile.modelFile)
+        }
+        // No planner, so no small model in memory to answer with.
+        assertNull(shipped("fast.json").quick)
+    }
+
+    @Test
+    fun answerModeParsingIsLenientAndUnknownTextIsNoChoice() {
+        assertEquals(AnswerMode.QUICK, AnswerMode.parse(" quick "))
+        assertEquals(AnswerMode.CAREFUL, AnswerMode.parse("Careful"))
+        assertNull(AnswerMode.parse("turbo"))
+        assertNull(AnswerMode.parse(null))
     }
 
     @Test

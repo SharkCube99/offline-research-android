@@ -1,0 +1,13 @@
+[
+  {"name": "Qwen3-1.7B-Q8_0.gguf", "kind": "model", "bytes": 1834426016, "sha256": "061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a"},
+  {"name": "Qwen3-4B-Q4_K_M.gguf", "kind": "model", "bytes": 2497280256, "sha256": "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5"},
+  {"name": "Ling-3.0-tiny-Q4_0.gguf", "kind": "model", "bytes": 4623917248, "sha256": "c1a548fd60cfb5a46d6e5fd7635224dec473664c9320a656132106bf7ce23cfb"},
+  {"name": "Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf", "kind": "model", "bytes": 12290628576, "sha256": "96b9c0af5c77a4ecaabe3983175112b5ece763261c1ece12b2494b692a70dad7"},
+  {"name": "wikipedia.db", "kind": "index", "bytes": 22570754048, "sha256": "cca60646f543deef8b62949d40e004d05fb2fbad7b1332736d5df876a1f1ee2a"},
+  {"name": "wikivoyage.db", "kind": "index", "bytes": 355127296, "sha256": "b4bfa0b61da4588e59cbf9c42726c1d3694c7102cb2d49f75ecabcfb3daadc2b"},
+  {"name": "cityplaces.db", "kind": "index", "bytes": 1613914112, "sha256": "d3e7229037c8e857dd0d8b62bae847dc43e187fdb23c60898a614670e78fac38"},
+  {"name": "ethereum.db", "kind": "index", "bytes": 14196736, "sha256": "c3870a3690b3e1ddc432136feb39a3b74d5caf6ae1c2b00d9ff03d589dc5ec85"},
+  {"name": "places.db", "kind": "index", "bytes": 14503936, "sha256": "c607b15cc956cdb271f69c8b8f4828d53905a5bc1071bb3c2d27792ab91d8276"},
+  {"name": "travelfacts.db", "kind": "index", "bytes": 1204224, "sha256": "126bbb4a4bfc000d7a2fd1dd2a9522cc1302132fe3f6d9100896872a3b242a8d"},
+  {"name": "firstaid.db", "kind": "index", "bytes": 331776, "sha256": "ae775ced55e0cc9f9e7dcef65f06f771a26268a102abc2e71bd149ec7ebd6eb4"}
+]

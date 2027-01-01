@@ -1,6 +1,8 @@
 package app.offlineresearch.ui
 
 import android.app.Application
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -19,9 +21,11 @@ import app.offlineresearch.engine.StressTag
 import app.offlineresearch.engine.SystemSnapshot
 import app.offlineresearch.engine.SystemStats
 import app.offlineresearch.engine.ThreadAffinity
+import app.offlineresearch.profiles.AnswerMode
 import app.offlineresearch.profiles.ModelProfile
 import app.offlineresearch.profiles.ProfileChoice
 import app.offlineresearch.profiles.ProfileStore
+import app.offlineresearch.profiles.QuickProfile
 import app.offlineresearch.rag.AnswerSettings
 import app.offlineresearch.location.GpsLocator
 import app.offlineresearch.rag.Calculator
@@ -44,14 +48,20 @@ import app.offlineresearch.rag.Reranking
 import app.offlineresearch.rag.Retriever
 import app.offlineresearch.rag.SourceCompressor
 import app.offlineresearch.rag.SqlDatabase
+import app.offlineresearch.setup.FileCatalog
+import app.offlineresearch.setup.FileImporter
+import app.offlineresearch.setup.ImportResult
+import app.offlineresearch.setup.KnownFile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -66,8 +76,12 @@ data class ChatMessage(
     val sources: List<Passage> = emptyList(),
     /** What the pipeline is doing; null once the answer is complete. */
     val stage: RagStage? = null,
-    /** The best search hit, shortened; shown while the answer is still being prepared. */
-    val preview: Passage? = null,
+    /** The best search hits, shortened; there to read while the answer is being prepared and written. */
+    val previews: List<Passage> = emptyList(),
+    /** How this answer was made; null for a question. */
+    val mode: AnswerMode? = null,
+    /** The question this answers, so that it can be asked again the other way. */
+    val question: String = "",
 )
 
 sealed interface ModelStatus {
@@ -81,6 +95,8 @@ sealed interface ModelStatus {
         val corpora: List<String>,
         /** Planner model file, or null when searching by keywords only. */
         val planner: String?,
+        /** The ways a question can be answered with the files on the phone. */
+        val modes: Set<AnswerMode>,
     ) : ModelStatus
 
     /** A file the app needs has not been pushed to the device. */
@@ -88,6 +104,9 @@ sealed interface ModelStatus {
 
     data class Failed(val reason: String) : ModelStatus
 }
+
+/** Copying picked files: which one, and how much of it (0 to 1) is done. */
+data class ImportProgress(val name: String, val index: Int, val total: Int, val fraction: Float)
 
 data class ChatUiState(
     val status: ModelStatus = ModelStatus.Loading,
@@ -102,7 +121,16 @@ data class ChatUiState(
     val pushedOverride: Boolean = false,
     /** "3 of 20" while a stress test runs. */
     val stressProgress: String? = null,
-)
+    /** What the user picked beside the question box; see [ModelStatus.Ready.modes] for what is possible. */
+    val mode: AnswerMode = AnswerMode.CAREFUL,
+    val importing: ImportProgress? = null,
+    /** What became of each file picked last time. */
+    val importResults: List<ImportResult> = emptyList(),
+) {
+    /** The picked mode where the files for it are there, else the one that works. */
+    val activeMode: AnswerMode
+        get() = (status as? ModelStatus.Ready)?.modes?.let { if (mode in it) mode else it.firstOrNull() } ?: mode
+}
 
 class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -147,19 +175,25 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         application.packageManager.getPackageInfo(application.packageName, 0).versionName ?: "unknown"
 
     private val _state = MutableStateFlow(
-        ChatUiState(profileChoice = profiles.choice, totalRamGb = profiles.totalRamBytes() / 1e9),
+        ChatUiState(profileChoice = profiles.choice, totalRamGb = profiles.totalRamBytes() / 1e9, mode = profiles.mode),
     )
     val state: StateFlow<ChatUiState> = _state.asStateFlow()
 
     private var profile: ModelProfile? = null
-    private var pipeline: RagPipeline? = null
+
+    /** One pipeline for each way of answering that the files on the phone allow. Empty while loading. */
+    private var pipelines: Map<AnswerMode, RagPipeline> = emptyMap()
     private var plannerName = KEYWORDS
     private var indexes: Map<String, SqlDatabase> = emptyMap()
-    private var pendingQuestion: String? = null
+    private var pendingQuestion: Pair<String, AnswerMode?>? = null
     private var pendingStress: Int? = null
     private var work: Job? = null
     private var loading: Job? = null
+    private var importJob: Job? = null
     private var priming: Job? = null
+
+    /** The modes whose answer rules have been read since the models were loaded. */
+    private val primed = mutableSetOf<AnswerMode>()
 
     init {
         // Why did the previous run end? Only Android knows, and only afterwards.
@@ -168,9 +202,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadModel() {
-        if (_state.value.generating) return
+        if (_state.value.generating || _state.value.importing != null) return
         profile = null
-        pipeline = null
+        pipelines = emptyMap()
         _state.update {
             it.copy(status = ModelStatus.Loading, profileChoice = profiles.choice, pushedOverride = profiles.hasPushedOverride())
         }
@@ -191,13 +225,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             _state.update {
                 it.copy(
                     status = status,
-                    metrics = if (ready) answerer.metrics() else null,
+                    metrics = if (ready) engineFor(it.copy(status = status).activeMode).metrics() else null,
                     system = if (ready) SystemStats.snapshot(getApplication()) else null,
                 )
             }
             if (ready) {
                 prime()
-                pendingStress?.let { runStress(it) } ?: pendingQuestion?.let { send(it) }
+                pendingStress?.let { runStress(it) } ?: pendingQuestion?.let { (question, mode) -> send(question, mode) }
             }
             pendingQuestion = null
             pendingStress = null
@@ -208,21 +242,42 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
      * Has the model read the answer rules now, while the user is still typing.
      * They are the same for every question and make up about half of a prompt.
      */
-    private fun prime() {
+    private fun prime(mode: AnswerMode = _state.value.activeMode) {
+        // Only the mode in use: two models reading at once would slow each other.
+        if (mode in primed) return
+        priming = viewModelScope.launch { readRules(mode) }
+    }
+
+    /** Reads the answer rules for [mode] into its model, or restores them from the saved file. Once per load. */
+    private suspend fun readRules(mode: AnswerMode) {
         val active = profile ?: return
-        val engine = answerer
-        val rules = PromptBuilder.system(active.promptSuffix, active.ownKnowledge, active.answerRules == "short")
-        priming = viewModelScope.launch {
-            try {
-                val start = System.currentTimeMillis()
-                engine.prime(rules, withContext(Dispatchers.IO) { savedRules(active, rules) })
-                Log.i(MetricsLog.TAG, "answer rules ready in ${System.currentTimeMillis() - start} ms")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(MetricsLog.TAG, "reading the answer rules ahead failed: ${e.message}")
+        if (mode !in pipelines || !primed.add(mode)) return
+        try {
+            val start = System.currentTimeMillis()
+            if (mode == AnswerMode.QUICK) {
+                // Three sentences; not worth a file.
+                plannerEngine.prime(PromptBuilder.system(active.planner?.promptSuffix.orEmpty(), ownKnowledge = false, short = true))
+            } else {
+                val rules = PromptBuilder.system(active.promptSuffix, active.ownKnowledge, active.answerRules == "short")
+                answerer.prime(rules, withContext(Dispatchers.IO) { savedRules(active, rules) })
             }
+            Log.i(MetricsLog.TAG, "answer rules ($mode) ready in ${System.currentTimeMillis() - start} ms")
+        } catch (e: CancellationException) {
+            primed.remove(mode)
+            throw e
+        } catch (e: Exception) {
+            Log.w(MetricsLog.TAG, "reading the answer rules ahead failed: ${e.message}")
         }
+    }
+
+    private fun engineFor(mode: AnswerMode): InferenceEngine = if (mode == AnswerMode.QUICK) plannerEngine else answerer
+
+    /** Picks how the next questions are answered. Both models are already loaded, so nothing has to reload. */
+    fun setMode(mode: AnswerMode) {
+        if (mode == _state.value.mode) return
+        profiles.mode = mode
+        _state.update { it.copy(mode = mode) }
+        if (!_state.value.generating) prime()
     }
 
     /**
@@ -253,13 +308,23 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val active = loaded.profile
         Log.i(MetricsLog.TAG, "profile: ${active.name} (${loaded.source})")
         val model = withContext(Dispatchers.IO) { profiles.findModel(active.modelFile) }
-            ?: return ModelStatus.Missing(
-                "Model file ${active.modelFile} (profile ${active.name}, ${loaded.source})",
+        val plannerFile = active.planner?.let { planner ->
+            withContext(Dispatchers.IO) { profiles.findModel(planner.modelFile) }
+        }
+        val oneModel = active.planner != null && active.planner.modelFile == active.modelFile
+        // The planner's model can answer by itself, so the app is useful before the large model is there.
+        val quick = active.quick?.takeIf { plannerFile != null && !oneModel }
+        if (model == null && quick == null) {
+            val small = active.planner?.modelFile?.takeIf { active.quick != null && !oneModel }
+            return ModelStatus.Missing(
+                (if (small != null) "AI model: $small for quick answers, or " else "AI model: ") +
+                    "${active.modelFile} (profile ${active.name}, ${loaded.source})",
                 profiles.modelDirs().map { it.absolutePath },
             )
+        }
         val indexFiles = withContext(Dispatchers.IO) { IndexFiles.find(profiles.indexDirs()) }
         if (indexFiles.isEmpty()) {
-            return ModelStatus.Missing("Knowledge index (*.db)", profiles.indexDirs().map { it.absolutePath })
+            return ModelStatus.Missing("Library: at least one knowledge file (*.db)", profiles.indexDirs().map { it.absolutePath })
         }
 
         fun config(contextSize: Int) = EngineConfig(
@@ -276,20 +341,22 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         // Free the old models first: two answerers do not fit in memory at once.
         plannerEngine.unload()
         answerer.unload()
+        primed.clear()
         answerer = when (active.engine) {
             // Android only lets an app run programs from its native library
             // directory, so the engine is packaged there under a library's name.
             "bmoe" -> BmoeEngine("$nativeLibDir/libbmoe-cli.so", active.engineArgs, active.think)
             else -> llamaAnswerer
         }
-        answerer.load(model.absolutePath, config(active.contextSize))
-        Log.i(MetricsLog.TAG, "system info: ${answerer.systemInfo()}")
+        if (model != null) {
+            answerer.load(model.absolutePath, config(active.contextSize))
+            Log.i(MetricsLog.TAG, "system info: ${answerer.systemInfo()}")
+        } else {
+            Log.w(MetricsLog.TAG, "model ${active.modelFile} not found; quick answers only")
+        }
 
         // The planner is optional: without its model file, search uses the question's keywords.
-        val plannerFile = active.planner?.let { planner ->
-            withContext(Dispatchers.IO) { profiles.findModel(planner.modelFile) }
-        }
-        val planner: QueryPlanner = if (active.planner != null && active.planner.modelFile == active.modelFile && active.engine != "bmoe") {
+        val planner: QueryPlanner = if (active.planner != null && oneModel && active.engine != "bmoe") {
             // One model does both jobs: nothing more to load, and no second model in memory.
             LlmPlanner(answerer, active.planner.promptSuffix, active.assistantPrefix)
         } else if (active.planner != null && plannerFile != null) {
@@ -320,9 +387,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         profile = active
         val compressor = SourceCompressor(active.retrievalBudgetTokens, active.sourcePassages)
-        pipeline = RagPipeline(
+        val retriever = Retriever(indexes)
+        val careful = RagPipeline(
             planner = planner,
-            retriever = Retriever(indexes),
+            retriever = retriever,
             selector = if (active.compressSources) {
                 compressor
             } else {
@@ -341,25 +409,60 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 assistantPrefix = active.assistantPrefix,
             ),
             seed = Random::nextInt,
-            preview = compressor::preview,
+            previews = compressor::previews,
             locate = ::locate,
             reranking = reranking,
         )
-        return ModelStatus.Ready(active.name, loaded.source, active.modelFile, indexFiles.keys.toList(), plannerFile?.name)
+        pipelines = buildMap {
+            if (model != null) put(AnswerMode.CAREFUL, careful)
+            if (quick != null) put(AnswerMode.QUICK, quickPipeline(active, quick, retriever))
+        }
+        return ModelStatus.Ready(
+            active.name, loaded.source, (model ?: plannerFile)!!.name, indexFiles.keys.toList(), plannerFile?.name, pipelines.keys,
+        )
     }
 
-    /** Asks [question] now, or as soon as loading has finished. */
-    fun ask(question: String) {
-        if (pipeline == null) pendingQuestion = question else send(question)
+    /**
+     * The planner's model answers by itself: no planning step, fewer passages,
+     * shorter rules and a shorter reply. It is held to the sources, because what
+     * so small a model knows by itself is the least reliable part of the app.
+     */
+    private fun quickPipeline(active: ModelProfile, quick: QuickProfile, retriever: Retriever): RagPipeline {
+        val compressor = SourceCompressor(quick.retrievalBudgetTokens, quick.sourcePassages)
+        return RagPipeline(
+            planner = KeywordPlanner,
+            retriever = retriever,
+            selector = compressor,
+            answerer = plannerEngine,
+            settings = AnswerSettings(
+                promptSuffix = active.planner?.promptSuffix.orEmpty(),
+                maxTokens = quick.maxTokens,
+                temperature = active.temperature,
+                topK = active.topK,
+                topP = active.topP,
+                presencePenalty = active.presencePenalty,
+                ownKnowledge = false,
+                shortRules = true,
+            ),
+            seed = Random::nextInt,
+            previews = compressor::previews,
+            locate = ::locate,
+        )
     }
 
-    fun send(question: String) {
+    /** Asks [question] now, or as soon as loading has finished. [mode] is for this question only; null = the picked one. */
+    fun ask(question: String, mode: AnswerMode? = null) {
+        if (pipelines.isEmpty()) pendingQuestion = question to mode else send(question, mode)
+    }
+
+    fun send(question: String, mode: AnswerMode? = null) {
         val text = question.trim()
-        if (text.isEmpty() || pipeline == null || _state.value.generating) return
+        if (text.isEmpty() || pipelines.isEmpty() || _state.value.generating || _state.value.importing != null) return
+        val chosen = mode?.takeIf { it in pipelines } ?: _state.value.activeMode
         _state.update { it.copy(generating = true) }
         work = viewModelScope.launch {
             try {
-                answer(text, null)
+                answer(text, null, chosen)
             } finally {
                 _state.update { it.copy(generating = false) }
             }
@@ -372,11 +475,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
      * (crash, low-memory kill) is visible as a missing tail.
      */
     fun runStress(count: Int = DEFAULT_STRESS_COUNT) {
-        if (pipeline == null) {
+        if (pipelines.isEmpty()) {
             pendingStress = count
             return
         }
-        if (_state.value.generating) return
+        if (_state.value.generating || _state.value.importing != null) return
+        val mode = _state.value.activeMode
         val questions = getApplication<Application>().assets.open(STRESS_ASSET).bufferedReader().useLines { lines ->
             lines.map { it.trim() }.filter { it.isNotEmpty() }.toList()
         }
@@ -389,7 +493,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 for (index in 1..total) {
                     _state.update { it.copy(stressProgress = "$index of $total") }
-                    answer(questions[index - 1], StressTag(run, index, total))
+                    answer(questions[index - 1], StressTag(run, index, total), mode)
                     completed = index
                 }
             } finally {
@@ -400,12 +504,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** Answers one question and logs it. Runs on the caller's coroutine; cancelling it stops the answer. */
-    private suspend fun answer(question: String, stress: StressTag?) {
+    private suspend fun answer(question: String, stress: StressTag?, mode: AnswerMode) {
         val active = profile ?: return
-        val rag = pipeline ?: return
+        val rag = pipelines[mode] ?: return
         _state.update {
-            it.copy(messages = it.messages + ChatMessage(true, question) + ChatMessage(false, "", stage = RagStage.SEARCHING))
+            it.copy(
+                messages = it.messages + ChatMessage(true, question) +
+                    ChatMessage(false, "", stage = RagStage.SEARCHING, mode = mode, question = question),
+                importResults = emptyList(), // read by now, and they take room from the answer
+            )
         }
+        // Asked in the mode that was not picked ("Answer carefully"): its rules are read
+        // while search and planner run, and the answer waits for them on the engine's thread.
+        prime(mode)
         val before = SystemStats.snapshot(getApplication())
         val raw = StringBuilder()
         var sources = emptyList<Passage>()
@@ -415,7 +526,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             rag.answer(question).collect { event ->
                 when (event) {
                     is RagEvent.Stage -> updateReply { it.copy(stage = event.stage) }
-                    is RagEvent.Preview -> updateReply { it.copy(preview = event.passage) }
+                    is RagEvent.Preview -> updateReply { it.copy(previews = event.passages) }
                     is RagEvent.Sources -> {
                         sources = event.sources
                         updateReply { it.copy(sources = event.sources) }
@@ -440,7 +551,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 val after = SystemStats.snapshot(getApplication())
                 val finished = report
                 if (failure == null && finished != null) {
-                    withContext(Dispatchers.IO) { log(active, question, text, sources, finished, before, after, stress) }
+                    withContext(Dispatchers.IO) { log(active, question, text, sources, finished, before, after, stress, mode) }
                 }
                 _state.update { it.copy(metrics = finished?.answerer ?: it.metrics, system = after) }
             }
@@ -456,16 +567,24 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         before: SystemSnapshot,
         after: SystemSnapshot,
         stress: StressTag?,
+        mode: AnswerMode,
     ) {
+        // A quick answer is logged as its own profile, so its speed is never averaged with the large model's.
+        val quickModel = active.planner?.takeIf { mode == AnswerMode.QUICK }
         metricsLog.record(
             report.answerer,
-            RunInfo(active.name, active.modelFile, active.contextSize, active.repack, appVersion, active.threadAffinity, active.batchSize),
+            RunInfo(
+                if (quickModel != null) "${active.name}-quick" else active.name,
+                quickModel?.modelFile ?: active.modelFile,
+                quickModel?.contextSize ?: active.contextSize,
+                active.repack, appVersion, active.threadAffinity, active.batchSize,
+            ),
             before,
             after,
             RagRecord(
                 question = question,
                 answer = answer,
-                planner = plannerName,
+                planner = if (quickModel != null) KEYWORDS else plannerName,
                 plannerFallback = report.plannerFallback,
                 queries = report.queries,
                 planMs = report.planMs,
@@ -485,6 +604,67 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             ),
             stress,
         )
+    }
+
+    /**
+     * Copies files the user picked (downloaded by the browser) into the app's
+     * folders, checking each, then loads what is there.
+     */
+    fun importFiles(uris: List<Uri>) {
+        if (uris.isEmpty() || _state.value.generating || _state.value.importing != null) return
+        _state.update { it.copy(importing = ImportProgress("", 1, uris.size, 0f), importResults = emptyList()) }
+        importJob = viewModelScope.launch {
+            var added = false
+            try {
+                // A load in progress may be reading the folders this is about to fill.
+                loading?.join()
+                val context = getApplication<Application>()
+                val importer = withContext(Dispatchers.IO) {
+                    FileImporter(
+                        FileCatalog.parse(context.assets.open(FileCatalog.ASSET).bufferedReader().use { it.readText() }),
+                        targetDir = { kind ->
+                            if (kind == KnownFile.Kind.MODEL) profiles.modelDirs().first() else profiles.indexDirs().first()
+                        },
+                    )
+                }
+                uris.forEachIndexed { index, uri ->
+                    val result = withContext(Dispatchers.IO) {
+                        val job = currentCoroutineContext()
+                        val (name, size) = describe(uri)
+                        var shown = -1
+                        importer.import(name, size, { context.contentResolver.openInputStream(uri) }) { copied, total ->
+                            job.ensureActive()
+                            val percent = (copied * 100 / total).toInt()
+                            if (percent != shown) {
+                                shown = percent
+                                _state.update { it.copy(importing = ImportProgress(name, index + 1, uris.size, percent / 100f)) }
+                            }
+                        }
+                    }
+                    Log.i(MetricsLog.TAG, "import: $result")
+                    added = added || result is ImportResult.Added
+                    _state.update { it.copy(importResults = it.importResults + result) }
+                }
+            } finally {
+                _state.update { it.copy(importing = null) }
+                // Also after a stop: the files finished before it are in place.
+                if (added) loadModel()
+            }
+        }
+    }
+
+    fun stopImport() {
+        importJob?.cancel()
+    }
+
+    /** The picked file's name and its size, where the phone says. */
+    private fun describe(uri: Uri): Pair<String, Long?> {
+        val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+        return getApplication<Application>().contentResolver.query(uri, columns, null, null, null)?.use { cursor ->
+            if (!cursor.moveToFirst()) return@use null
+            val name = cursor.getString(0) ?: return@use null
+            name to if (cursor.isNull(1)) null else cursor.getLong(1)
+        } ?: ((uri.lastPathSegment ?: "file").substringAfterLast('/') to null)
     }
 
     /** Stops the current answer, and the stress test if one is running. */

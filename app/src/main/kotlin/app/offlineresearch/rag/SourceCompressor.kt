@@ -69,6 +69,11 @@ class SourceCompressor(
     private val estimateTokens: (String) -> Int = ::roughTokens,
 ) : SourceSelector {
 
+    companion object {
+        /** How many passages are shown while the answer is being prepared. */
+        const val PREVIEWS = 3
+    }
+
     private class Sentence(
         val passage: Int,
         val position: Int,
@@ -184,11 +189,14 @@ class SourceCompressor(
         }
     }
 
-    /** A short excerpt of the best passage, to show the moment search returns. */
-    fun preview(question: String, ranked: List<Passage>, previewTokens: Int = 90): Passage? {
-        val best = ranked.firstOrNull() ?: return null
-        return SourceCompressor(previewTokens, maxPassages = 1, estimateTokens = estimateTokens)
-            .select(question, listOf(best)).firstOrNull()
+    /**
+     * Short excerpts of the best passages, one per article, to show the moment
+     * search returns. Each keeps its full text, so it can be opened and read
+     * while the model is still working.
+     */
+    fun previews(question: String, ranked: List<Passage>, count: Int = PREVIEWS, previewTokens: Int = 60): List<Passage> {
+        val one = SourceCompressor(previewTokens, maxPassages = 1, estimateTokens = estimateTokens)
+        return ranked.distinctBy { it.sourceKey }.take(count).mapNotNull { one.select(question, listOf(it)).firstOrNull() }
     }
 
     private fun candidates(ranked: List<Passage>): List<Passage> {

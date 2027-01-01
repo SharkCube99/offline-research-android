@@ -318,6 +318,17 @@ Reading the sources is now most of the fast tier's wait, so the next saving is f
 - **Configuration:** a `reranker` block in the profile. No shipped tier has one. `profiles/fast-rerank.json` is the fast profile with it and with 200 tokens of sources from 4 passages; push it as `profile.json` to try it.
 - **State:** it runs. On the emulator it scored 18 to 20 passages (about 7,300 tokens) in 10 to 12 s, a figure that says nothing about a phone. Whether it finds better passages than search alone, and whether its own time is less than what the shorter prompt saves, has not been measured. It stays out of the tiers until both are.
 
+## Passages at once, quick answers, and setup without a computer (2027-01-01, version 0.9.0)
+
+Checked in an x86 emulator that translates arm64 code, so its speeds say nothing about a phone. None of this has been measured on a phone yet; `scripts/measure.sh --mode quick` is there to do it.
+
+- **Passages at once.** `RagEvent.Preview` now carries up to three excerpts, one per article, instead of one. They can be opened in full while the model works, and they stay above the answer while it is written instead of vanishing at its first word. They are not numbered: an answer's `[1]` refers to the final sources, which are chosen later. The list stops following the answer once the reader drags it, so reading a passage is not interrupted.
+- **Quick answers.** The `quick` section of a profile offers a second way to answer, picked beside the question box. The planner's model, which is in memory anyway, writes the answer itself: no planning step, a 200-token source budget, the short rules, at most 256 tokens. Switching loads nothing. It is held to the sources (`PromptBuilder`, short rules with own knowledge off), because what a 1.7B model knows by itself is the least reliable thing the app could say. Every quick answer is labelled, warns that it may be wrong, and offers "Answer carefully". Careful stays the default. Its quality has not been graded. In an emulator run on 2027-01-01 it answered "What is the emergency number in Japan?" with 110 (police) alone, although its source also gave 119 for the fire department: a quick answer can be correct and still leave out what matters.
+- **Usable with the small model alone.** If the large model's file is missing but the planner's is there, the app starts with quick answers only and says so, instead of refusing to start.
+- **Only the picked mode's rules are read ahead.** Two models reading at the same time would slow each other. The other mode's rules are read when it is first picked, or beside the search when a question uses it.
+- **Logged apart.** A quick answer is recorded with the profile name `<name>-quick` and the planner's model file.
+- **Setup without a computer.** The website's `/get` page starts the downloads in the browser; `setup/FileImporter.kt` copies the picked files into the app's folders. The app still has no network permission: opening the page is an intent to the browser. Only files listed in `assets/files.json` are accepted, and a file gets its final name only after its SHA-256 matches. The price of the file picker is a copy, so a file needs twice its size free while it is added; for Wikipedia (22.6 GB) the adb script is the better way.
+
 ## Decisions and defaults
 
 | Decision | Choice | Reason |

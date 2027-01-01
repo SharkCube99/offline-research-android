@@ -17,7 +17,7 @@ You are a senior Android and on-device ML engineer. Build an Android application
 
 ## 3. Hard constraints
 
-- **Offline by construction.** The release app must not declare the `INTERNET` permission. Models and data are provisioned by a script over adb, never by the app. Every feature must work in airplane mode.
+- **Offline by construction.** The release app must not declare the `INTERNET` permission. Models and data are provisioned by a script over adb, or downloaded by the phone's browser and handed to the app through Android's file picker; never downloaded by the app (decided 2027-01-01). Every feature must work in airplane mode.
 - **Target:** Android, `arm64-v8a` only. Kotlin and Jetpack Compose for the UI. Native inference through llama.cpp via a JNI bridge (NDK and CMake).
 - **Development device** is a Redmi 12 5G (Snapdragon 4 Gen 2, 8 GB RAM, UFS 2.2). It is a low-end reference: it must run the small tier. The 35B tier is validated on a 12 GB device.
 - **Model choice is configuration, not code.** Swapping models must be a config change with no code edits.
